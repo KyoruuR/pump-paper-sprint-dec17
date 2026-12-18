@@ -5,10 +5,11 @@
 [![reward](https://make.fun/badge/u-bryanphan-pump-fun-6h-paper-sprint-dec-17-87d6f123/KyoruuR/pump-paper-sprint-dec17/reward.svg)](https://make.fun/bounty/u-bryanphan-pump-fun-6h-paper-sprint-dec-17-87d6f123?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-pump-fun-6h-paper-sprint-dec-17-87d6f123)
 
 Deterministic Pump.fun paper-trading bot for the make.fun replay harness. It buys
-only young coins with proven real demand (mid-band real SOL reserve, broad-based
-buying pressure over the last ~100 slots, creator not seen selling), stakes a small
-fixed amount per coin, cuts losers at -7%, and lets winners run under a 15%
-trailing stop with a short time exit. Paper money only; no real funds are traded.
+small lottery tickets in three situations (early strength, deep dip with buyers
+returning, strong launch slot), with zero buy-slippage tolerance so fills only
+happen when the price did not run during latency, a -5% stop, a 600-slot time
+exit, no take-profit, and capped add-on buys into positions already up 50%+.
+Paper money only; no real funds are traded.
 
 ## Run it
 

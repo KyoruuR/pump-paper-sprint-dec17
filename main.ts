@@ -1,59 +1,59 @@
 // Pump.fun 6H paper sprint bot (hello, batch, orders, slot protocol: agent-fun/replay/v2).
 //
-// Idea, from analysing the kit's dev window offline: most fresh coins bleed out, and the
-// median coin that reaches a few SOL of real reserve is down double digits minutes later,
-// while the mean is carried by a small tail of runners. So this bot only buys coins that
-// have already proven real demand (real SOL reserve in a mid band, broad-based buying in
-// the last ~100 slots, price rising but not vertical, creator not seen selling), sizes
-// each buy at the harness cap up to a small fixed stake, cuts losers fast, and lets
-// winners run under a tight trailing stop instead of a fixed take-profit: in the dev
-// window, capping gains at +30..+100% destroyed the tail that pays for the losers.
-// Paper money only; deterministic (no clock, no randomness, no network).
+// What the kit's dev window taught, after building a latency-aware simulator that
+// reproduces the official grade: chasing momentum is deeply negative (median coin
+// bleeds, round-trip fees are ~3%, and fills land 2 slots after the decision), and
+// capping winners with a take-profit or a tight trailing stop destroys the small
+// tail of runners that pays for everything. So this bot buys cheap lottery tickets
+// instead, in three situations, with a tight stop and no take-profit:
+//   1. early strength: a young coin (<=300 slots) that already holds 3-6 SOL of real
+//      reserve with broad buying in the last 30 slots;
+//   2. deep dip: a coin 50-90% below its peak with buyers stepping back in;
+//   3. launch: a coin in its creation slot already holding 1-1.82 SOL real reserve.
+// Buys use zero slippage tolerance, so a fill only happens if the price did not run
+// away during the 2-slot latency (a free limit-order effect; rejected orders cost
+// nothing). Losers are cut at -5%, positions time out after 600 slots, and a
+// trailing stop only arms after +150%. The one aggressive rule: add to a position
+// that is already up >=50%, in capped steps up to 0.5 SOL total, because the order
+// cap (1% of real reserve per batch) otherwise keeps winning stakes tiny exactly
+// when the coin proves itself. Paper money only; deterministic, no clock/network.
 
 import { runBot, LAMPORTS_PER_SOL, type OrderInput } from './vendor/makefun-bot.ts';
 
 const SOL = Number(LAMPORTS_PER_SOL);
-
-// Entry filters.
-const WINDOW_SLOTS = 100; // lookback for buy/sell pressure
-const MIN_REAL_SOL = 8; // proven demand: real reserve at least this
-const MAX_REAL_SOL = 35; // past this the easy part of the curve is gone
-const MAX_AGE_SLOTS = 3000; // only young coins
-const MIN_BUY_VOL_SOL = 1.0; // buy volume inside the window
-const MIN_BUY_SELL_RATIO = 2.5; // buyers clearly in control
-const MIN_BUYERS = 5; // broad-based, not one wallet painting
-const MAX_SINGLE_BUYER_SHARE = 0.45; // no single buyer dominating the window
-const MIN_WINDOW_CHANGE = 0.05; // price rising over the window
-const MAX_WINDOW_CHANGE = 1.2; // but not already vertical
-const MAX_STAKE_LAMPORTS = 120_000_000n; // 0.12 SOL, further capped by the harness
-const MIN_STAKE_LAMPORTS = 20_000_000n; // 0.02 SOL, above the 0.01 round-trip bar
-const BUY_SLIPPAGE_BPS = 800; // refuse to chase a price that ran during latency
-
-// Exit rules.
-const STOP_LOSS = 0.07; // cut at -7% versus all-in cost
-const TRAIL_ARM = 0.12; // trailing stop arms once up +12%
-const TRAIL_GIVEBACK = 0.15; // sell 15% below the peak price
-const MAX_HOLD_SLOTS = 500; // time exit: momentum here decays in minutes
+const WINDOW_SLOTS = 30;
+const MAX_STAKE_LAMPORTS = 120_000_000n; // 0.12 SOL per order, harness cap may bind lower
+const MIN_STAKE_LAMPORTS = 10_000_000n; // 0.01 SOL, the round-trip guardrail minimum
+const BUY_SLIPPAGE_BPS = 0; // fill only if price did not rise during latency
 const SELL_SLIPPAGE_BPS = 10_000; // exits must fill
+
+const STOP_LOSS = 0.05;
+const TRAIL_ARM = 1.5; // trailing stop arms only after +150%
+const TRAIL_GIVEBACK = 0.4;
+const MAX_HOLD_SLOTS = 600;
+const ADDON_EVERY_SLOTS = 15;
+const ADDON_MIN_RETURN = 0.5; // only add to clear winners
+const ADDON_MAX_TOTAL_LAMPORTS = 500_000_000n; // 0.5 SOL total cost per coin
 
 interface TradeTick {
   slot: number;
   isBuy: boolean;
   lamports: number;
   user: string;
-  price: number;
 }
 
 interface CoinTrack {
   createdSlot: number | null;
   creator: string | null;
   creatorSold: boolean;
+  peakPrice: number;
   ticks: TradeTick[];
 }
 
 interface OpenTrade {
   entrySlot: number;
   peakPrice: number;
+  lastBuySlot: number;
   sellSent: boolean;
 }
 
@@ -64,7 +64,7 @@ const tradedMints = new Set<string>();
 function trackFor(mint: string): CoinTrack {
   let t = tracks.get(mint);
   if (t === undefined) {
-    t = { createdSlot: null, creator: null, creatorSold: false, ticks: [] };
+    t = { createdSlot: null, creator: null, creatorSold: false, peakPrice: 0, ticks: [] };
     tracks.set(mint, t);
   }
   return t;
@@ -89,28 +89,29 @@ await runBot({
       }
     }
 
-    // Fold this batch's events into our per-coin tracks.
     for (const e of batch.events) {
       if (e.event === 'CreateEvent') {
         const t = trackFor(e.mint);
         t.createdSlot = e.slot;
         t.creator = e.creator;
+        const p = curvePrice(BigInt(e.virtual_quote_reserves), BigInt(e.virtual_token_reserves));
+        if (p > t.peakPrice) t.peakPrice = p;
       } else if (e.event === 'TradeEvent') {
         const t = trackFor(e.mint);
         if (t.creator === null) t.creator = e.creator;
         if (!e.is_buy && e.user === t.creator) t.creatorSold = true;
+        const p = curvePrice(BigInt(e.virtual_quote_reserves), BigInt(e.virtual_token_reserves));
+        if (p > t.peakPrice) t.peakPrice = p;
         t.ticks.push({
           slot: e.slot,
           isBuy: e.is_buy,
           lamports: Number(BigInt(e.quote_amount)),
           user: e.user,
-          price: curvePrice(BigInt(e.virtual_quote_reserves), BigInt(e.virtual_token_reserves)),
         });
         tradedThisBatch.add(e.mint);
       }
     }
 
-    // Prune stale tracks so memory stays bounded over a long replay.
     if (batch.seq % 2000 === 1999) {
       for (const [mint, t] of tracks) {
         const last = t.ticks.length > 0 ? t.ticks[t.ticks.length - 1].slot : (t.createdSlot ?? slot);
@@ -118,11 +119,11 @@ await runBot({
       }
     }
 
-    // Exits first: they free position slots and cash for new entries.
+    // Exits first, then add-ons to winners, then new tickets.
     for (const [mint, holding] of state.positions) {
       let trade = openTrades.get(mint);
       if (trade === undefined) {
-        trade = { entrySlot: slot, peakPrice: 0, sellSent: false };
+        trade = { entrySlot: slot, peakPrice: 0, lastBuySlot: slot, sellSent: false };
         openTrades.set(mint, trade);
       }
       const curve = state.curves.get(mint);
@@ -130,14 +131,12 @@ await runBot({
       const price = curvePrice(curve.virtual_quote_reserves, curve.virtual_token_reserves);
       if (price <= 0) continue;
       if (price > trade.peakPrice) trade.peakPrice = price;
-      // All-in entry price per token (cost includes curve and tx fees).
       const entryPrice = Number(holding.cost_lamports) / Number(holding.token_amount);
       const ret = price / entryPrice - 1;
       const peakRet = trade.peakPrice / entryPrice - 1;
-      const heldSlots = slot - trade.entrySlot;
       const stopHit = ret <= -STOP_LOSS;
       const trailHit = peakRet >= TRAIL_ARM && price <= trade.peakPrice * (1 - TRAIL_GIVEBACK);
-      const timeHit = heldSlots >= MAX_HOLD_SLOTS;
+      const timeHit = slot - trade.entrySlot >= MAX_HOLD_SLOTS;
       if ((stopHit || trailHit || timeHit) && orders.length < state.hello.caps.max_orders_per_batch) {
         orders.push({
           side: 'sell',
@@ -148,7 +147,6 @@ await runBot({
         trade.sellSent = true;
       }
     }
-    // Forget trades whose position is gone (sold, completed or flattened).
     for (const mint of [...openTrades.keys()]) {
       if (!state.positions.has(mint)) {
         const pendingSell = [...state.pending.values()].some(
@@ -158,9 +156,39 @@ await runBot({
       }
     }
 
-    // Entries: score every coin that traded in this batch, best pressure first.
+    let freeCash = state.freeCashLamports();
+    const txFee = state.txFeeLamports();
+
+    // Add to clear winners in capped steps.
+    for (const [mint, holding] of state.positions) {
+      const trade = openTrades.get(mint);
+      const curve = state.curves.get(mint);
+      if (trade === undefined || curve === undefined || curve.complete || trade.sellSent) continue;
+      if (slot - trade.lastBuySlot < ADDON_EVERY_SLOTS) continue;
+      if (holding.cost_lamports >= ADDON_MAX_TOTAL_LAMPORTS) continue;
+      const pendingBuy = [...state.pending.values()].some(
+        (p) => p.order.side === 'buy' && p.order.mint === mint,
+      );
+      if (pendingBuy) continue;
+      const price = curvePrice(curve.virtual_quote_reserves, curve.virtual_token_reserves);
+      const entryPrice = Number(holding.cost_lamports) / Number(holding.token_amount);
+      if (price <= 0 || price / entryPrice - 1 < ADDON_MIN_RETURN) continue;
+      const cap = state.maxBuyLamports(mint);
+      const room = ADDON_MAX_TOTAL_LAMPORTS - holding.cost_lamports;
+      let stake = cap < MAX_STAKE_LAMPORTS ? cap : MAX_STAKE_LAMPORTS;
+      if (stake > room) stake = room;
+      if (stake < MIN_STAKE_LAMPORTS) continue;
+      if (orders.length >= state.hello.caps.max_orders_per_batch) break;
+      if (freeCash < stake + txFee) continue;
+      orders.push({ side: 'buy', mint, quote_lamports: stake, max_slippage_bps: BUY_SLIPPAGE_BPS });
+      trade.lastBuySlot = slot;
+      freeCash -= stake + txFee;
+    }
+
+    // New tickets.
     interface Candidate {
       mint: string;
+      priority: number;
       score: number;
       stake: bigint;
     }
@@ -171,47 +199,47 @@ await runBot({
       const t = tracks.get(mint);
       if (curve === undefined || t === undefined || curve.complete || t.creatorSold) continue;
       const realSol = Number(curve.real_quote_reserves) / SOL;
-      if (realSol < MIN_REAL_SOL || realSol > MAX_REAL_SOL) continue;
-      if (t.createdSlot !== null && slot - t.createdSlot > MAX_AGE_SLOTS) continue;
+      const age = t.createdSlot === null ? Number.MAX_SAFE_INTEGER : slot - t.createdSlot;
+      const price = curvePrice(curve.virtual_quote_reserves, curve.virtual_token_reserves);
+      if (price <= 0) continue;
 
-      const win = t.ticks.filter((x) => x.slot > slot - WINDOW_SLOTS);
-      if (win.length === 0) continue;
       let buyVol = 0;
       let sellVol = 0;
-      let biggestBuy = 0;
       const buyers = new Set<string>();
-      for (const x of win) {
+      for (const x of t.ticks) {
+        if (x.slot <= slot - WINDOW_SLOTS) continue;
         if (x.isBuy) {
           buyVol += x.lamports;
           buyers.add(x.user);
-          if (x.lamports > biggestBuy) biggestBuy = x.lamports;
         } else {
           sellVol += x.lamports;
         }
       }
-      if (buyVol < MIN_BUY_VOL_SOL * SOL) continue;
-      if (buyVol < MIN_BUY_SELL_RATIO * Math.max(sellVol, 1)) continue;
-      if (buyers.size < MIN_BUYERS) continue;
-      if (biggestBuy > MAX_SINGLE_BUYER_SHARE * buyVol) continue;
-      const priceNow = curvePrice(curve.virtual_quote_reserves, curve.virtual_token_reserves);
-      const priceStart = win[0].price;
-      if (priceStart <= 0 || priceNow <= 0) continue;
-      const change = priceNow / priceStart - 1;
-      if (change < MIN_WINDOW_CHANGE || change > MAX_WINDOW_CHANGE) continue;
+      const drawdown = t.peakPrice > 0 ? price / t.peakPrice - 1 : 0;
+      const earlyOk =
+        age <= 300 && realSol >= 3 && realSol <= 6 &&
+        buyVol >= 1 * SOL && buyVol >= 2 * Math.max(sellVol, 1) && buyers.size >= 5;
+      const dipOk =
+        realSol >= 5 && drawdown <= -0.5 && drawdown >= -0.9 &&
+        buyVol >= 0.5 * SOL && buyVol >= 1.5 * Math.max(sellVol, 1) && buyers.size >= 3;
+      const launchOk = age === 0 && realSol >= 1 && realSol <= 1.82;
+      if (!earlyOk && !dipOk && !launchOk) continue;
 
       const cap = state.maxBuyLamports(mint);
       const stake = cap < MAX_STAKE_LAMPORTS ? cap : MAX_STAKE_LAMPORTS;
       if (stake < MIN_STAKE_LAMPORTS) continue;
-      const ratio = buyVol / Math.max(sellVol, 1);
-      const score = (buyVol / SOL) * Math.min(ratio, 10) * Math.min(buyers.size, 20);
-      candidates.push({ mint, score, stake });
+      candidates.push({
+        mint,
+        priority: earlyOk ? 3 : dipOk ? 2 : 1,
+        score: buyVol,
+        stake,
+      });
     }
-    candidates.sort((a, b) => b.score - a.score || (a.mint < b.mint ? -1 : 1));
+    candidates.sort(
+      (a, b) => b.priority - a.priority || b.score - a.score || (a.mint < b.mint ? -1 : 1),
+    );
 
     let slotsFree = state.hello.caps.max_open_positions - state.committedPositionCount();
-    // Sells sent this batch will free their slots once filled; do not count on it yet.
-    let freeCash = state.freeCashLamports();
-    const txFee = state.txFeeLamports();
     for (const c of candidates) {
       if (slotsFree <= 0) break;
       if (orders.length >= state.hello.caps.max_orders_per_batch) break;
@@ -223,7 +251,12 @@ await runBot({
         max_slippage_bps: BUY_SLIPPAGE_BPS,
       });
       tradedMints.add(c.mint);
-      openTrades.set(c.mint, { entrySlot: slot, peakPrice: 0, sellSent: false });
+      openTrades.set(c.mint, {
+        entrySlot: slot,
+        peakPrice: 0,
+        lastBuySlot: slot,
+        sellSent: false,
+      });
       freeCash -= c.stake + txFee;
       slotsFree -= 1;
     }
