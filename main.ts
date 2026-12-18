@@ -108,6 +108,8 @@ await runBot({
           lamports: Number(BigInt(e.quote_amount)),
           user: e.user,
         });
+        // Keep only the lookback window so hot coins stay cheap to scan.
+        while (t.ticks.length > 0 && t.ticks[0].slot <= e.slot - WINDOW_SLOTS) t.ticks.shift();
         tradedThisBatch.add(e.mint);
       }
     }
